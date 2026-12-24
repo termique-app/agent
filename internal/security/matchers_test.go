@@ -1,6 +1,7 @@
 package security
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -254,5 +255,26 @@ func TestParseAccessLine_CapsPath(t *testing.T) {
 	line := `1.2.3.4 - - [22/Jul/2026:10:15:32 +0000] "GET /` + strings.Repeat("&", 8000) + ` HTTP/1.1" 200 5 "-" "-"`
 	if _, path, _, ok := ParseAccessLine(line); !ok || len(path) != maxPathLen {
 		t.Fatalf("ok=%v len=%d", ok, len(path))
+	}
+}
+
+func TestPathSpikeAggregatorForgetsExpiredKeysAndStaysBounded(t *testing.T) {
+	agg := NewPathSpikeAggregator(2)
+	now := time.Now()
+	for i := 0; i < 100_000; i++ {
+		agg.Observe("203.0.113.9", fmt.Sprintf("/p%d", i), now)
+	}
+	if n := len(agg.byKey.byKey); n != maxTrackedKeys {
+		t.Fatalf("tracked %d keys, want the cap %d", n, maxTrackedKeys)
+	}
+
+	now = now.Add(2 * time.Minute)
+	agg.Observe("203.0.113.9", "/login", now)
+	if n := len(agg.byKey.byKey); n != 1 {
+		t.Fatalf("tracked %d keys after the window, want 1", n)
+	}
+	agg.Observe("203.0.113.9", "/login", now)
+	if agg.Observe("203.0.113.9", "/login", now) == nil {
+		t.Fatal("a brute force after the prune must still be reported")
 	}
 }

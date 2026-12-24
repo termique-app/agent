@@ -123,7 +123,8 @@ func ParseAccessLine(line string) (ip string, path string, statusClass string, o
 	case '5':
 		statusClass = "5xx"
 	}
-	return m[1], rawPath, statusClass, true
+	// Cloned: a substring would keep the whole log line alive in the aggregators.
+	return strings.Clone(m[1]), strings.Clone(rawPath), statusClass, true
 }
 
 // SpikeAggregator maintains a rolling 1-minute per-source-IP 4xx/5xx counter
@@ -133,8 +134,40 @@ func ParseAccessLine(line string) (ip string, path string, statusClass string, o
 type SpikeAggregator struct {
 	mu        sync.Mutex
 	threshold int
+	byIP      windows[string]
+}
+
+// maxTrackedKeys bounds what one minute of traffic can hold in memory. Keys
+// past it are not counted until the next prune, at most a minute later.
+const maxTrackedKeys = 20_000
+
+// windows counts hits per key over one window and forgets expired keys.
+type windows[K comparable] struct {
 	window    time.Duration
-	byIP      map[string]*ipWindow
+	byKey     map[K]*ipWindow
+	lastPrune time.Time
+}
+
+// hit counts one event for key, or returns nil when the table is full.
+func (t *windows[K]) hit(key K, now time.Time) *ipWindow {
+	if now.Sub(t.lastPrune) >= t.window {
+		for k, w := range t.byKey {
+			if now.Sub(w.windowStart) >= t.window {
+				delete(t.byKey, k)
+			}
+		}
+		t.lastPrune = now
+	}
+	w, ok := t.byKey[key]
+	if !ok && len(t.byKey) >= maxTrackedKeys {
+		return nil
+	}
+	if !ok || now.Sub(w.windowStart) >= t.window {
+		w = &ipWindow{windowStart: now}
+		t.byKey[key] = w
+	}
+	w.count++
+	return w
 }
 
 type ipWindow struct {
@@ -152,8 +185,7 @@ func NewSpikeAggregator(threshold int) *SpikeAggregator {
 	}
 	return &SpikeAggregator{
 		threshold: threshold,
-		window:    time.Minute,
-		byIP:      map[string]*ipWindow{},
+		byIP:      windows[string]{window: time.Minute, byKey: map[string]*ipWindow{}},
 	}
 }
 
@@ -165,14 +197,8 @@ func (a *SpikeAggregator) Observe(ip, statusClass string, now time.Time) *Event 
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	w, ok := a.byIP[ip]
-	if !ok || now.Sub(w.windowStart) >= a.window {
-		w = &ipWindow{windowStart: now}
-		a.byIP[ip] = w
-	}
-	w.count++
-
-	if w.count > a.threshold && !w.emitted {
+	w := a.byIP.hit(ip, now)
+	if w != nil && w.count > a.threshold && !w.emitted {
 		w.emitted = true
 		return &Event{
 			Type:        EventHTTPErrorSpike,
@@ -203,8 +229,7 @@ type pathKey struct {
 type PathSpikeAggregator struct {
 	mu        sync.Mutex
 	threshold int
-	window    time.Duration
-	byKey     map[pathKey]*ipWindow
+	byKey     windows[pathKey]
 }
 
 // NewPathSpikeAggregator creates an aggregator with the given per-(IP, path)
@@ -215,8 +240,7 @@ func NewPathSpikeAggregator(threshold int) *PathSpikeAggregator {
 	}
 	return &PathSpikeAggregator{
 		threshold: threshold,
-		window:    time.Minute,
-		byKey:     map[pathKey]*ipWindow{},
+		byKey:     windows[pathKey]{window: time.Minute, byKey: map[pathKey]*ipWindow{}},
 	}
 }
 
@@ -227,15 +251,8 @@ func (a *PathSpikeAggregator) Observe(ip, path string, now time.Time) *Event {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	key := pathKey{ip: ip, path: path}
-	w, ok := a.byKey[key]
-	if !ok || now.Sub(w.windowStart) >= a.window {
-		w = &ipWindow{windowStart: now}
-		a.byKey[key] = w
-	}
-	w.count++
-
-	if w.count > a.threshold && !w.emitted {
+	w := a.byKey.hit(pathKey{ip: ip, path: path}, now)
+	if w != nil && w.count > a.threshold && !w.emitted {
 		w.emitted = true
 		return &Event{
 			Type:        EventHTTPPathBruteForce,
