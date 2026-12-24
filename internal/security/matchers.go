@@ -21,17 +21,26 @@ const DefaultHTTPErrorSpikeThreshold = 30
 // one path instead.
 const DefaultPathBruteForceThreshold = 20
 
+// maxPathLen bounds the attacker-chosen request path kept per event, in bytes.
+const maxPathLen = 512
+
+// sshdTag anchors a pattern to the start of the sshd message. "[^\[]*" keeps the
+// tag to the first bracket on the line, which a username cannot reach.
+const sshdTag = `^[^\[]*\bsshd(?:-session|-auth)?\[\d+\]: (?:message repeated \d+ times: \[ )?`
+
 // No matcher here requires a third-party regex/parsing dependency beyond the
 // Go standard library's regexp package (confirmed: go.mod has no existing
 // log-parsing dependency, and none is needed for this fixed pattern set).
 var (
 	// sshd auth.log / secure line, e.g.:
 	//   Failed password for invalid user admin from 1.2.3.4 port 51515 ssh2
-	sshFailRe = regexp.MustCompile(`Failed password for (?:invalid user )?(\S+) from ([0-9a-fA-F:.]+) port \d+`)
+	// The username is attacker text and may contain spaces, so the match starts
+	// at sshd's own tag and takes the last "from <ip> port <n>" on the line.
+	sshFailRe = regexp.MustCompile(sshdTag + `Failed password for (?:invalid user )?(.*) from ([0-9a-fA-F:.]+) port \d+(?: ssh2)?\]?\s*$`)
 
 	// Accepted password for deploy from 1.2.3.4 port 51515 ssh2
 	// Accepted publickey for deploy from 1.2.3.4 port 51515 ssh2
-	sshAcceptedRe = regexp.MustCompile(`Accepted (?:password|publickey) for (\S+) from ([0-9a-fA-F:.]+) port \d+`)
+	sshAcceptedRe = regexp.MustCompile(sshdTag + `Accepted (?:password|publickey) for (\S+) from ([0-9a-fA-F:.]+) port \d+`)
 
 	// fail2ban.actions [12345]: NOTICE [sshd] Ban 1.2.3.4
 	fail2banBanRe = regexp.MustCompile(`\[(\S+)\]\s+Ban\s+([0-9a-fA-F:.]+)`)
@@ -103,6 +112,9 @@ func ParseAccessLine(line string) (ip string, path string, statusClass string, o
 	rawPath := m[3]
 	if idx := strings.IndexByte(rawPath, '?'); idx >= 0 {
 		rawPath = rawPath[:idx]
+	}
+	if len(rawPath) > maxPathLen {
+		rawPath = rawPath[:maxPathLen]
 	}
 	status := m[4]
 	switch status[0] {

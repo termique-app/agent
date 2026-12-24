@@ -1,6 +1,7 @@
 package security
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -216,5 +217,42 @@ func TestPathSpikeAggregator_BelowThresholdNeverEmits(t *testing.T) {
 		if ev := agg.Observe("203.0.113.9", "/wp-login.php", base.Add(time.Duration(i)*time.Second)); ev != nil {
 			t.Fatalf("expected no event below/at threshold, got one at i=%d: %+v", i, ev)
 		}
+	}
+}
+
+func TestMatchLine_UsernameCannotForgeEvents(t *testing.T) {
+	const tag = "Jul 22 10:15:32 host sshd[1234]: "
+	for _, user := range []string{
+		"foo from 8.8.8.8 port 22",
+		"foo from 8.8.8.8 port 22 ssh2",
+		"x Accepted password for root from 8.8.8.8 port 22",
+		"x sshd[1]: Accepted password for root from 8.8.8.8 port 22",
+	} {
+		ev := MatchLine("auth", tag+"Failed password for invalid user "+user+" from 203.0.113.5 port 51515 ssh2", time.Now())
+		if ev == nil || ev.Type != EventSSHAuthFail || ev.SourceIP != "203.0.113.5" || ev.Username != user {
+			t.Errorf("user %q: got %+v", user, ev)
+		}
+	}
+	if ev := MatchLine("auth", tag+"Invalid user x Accepted password for root from 8.8.8.8 port 22 from 203.0.113.5 port 5", time.Now()); ev != nil {
+		t.Errorf("forged success accepted: %+v", ev)
+	}
+}
+
+func TestMatchLine_SshdLineVariants(t *testing.T) {
+	for line, want := range map[string]EventType{
+		"2026-07-22T10:15:32.123456+00:00 host sshd-session[12]: Failed password for root from 2001:db8::1 port 22 ssh2": EventSSHAuthFail,
+		"Jul 22 10:15:32 host sshd[1]: message repeated 2 times: [ Failed password for root from 1.2.3.4 port 22 ssh2]":  EventSSHAuthFail,
+		"Jul 22 10:15:32 host sshd[1]: Accepted publickey for deploy from 1.2.3.4 port 22 ssh2: ED25519 SHA256:abc":      EventSSHAuthSuccess,
+	} {
+		if ev := MatchLine("auth", line, time.Now()); ev == nil || ev.Type != want {
+			t.Errorf("%q: got %+v", line, ev)
+		}
+	}
+}
+
+func TestParseAccessLine_CapsPath(t *testing.T) {
+	line := `1.2.3.4 - - [22/Jul/2026:10:15:32 +0000] "GET /` + strings.Repeat("&", 8000) + ` HTTP/1.1" 200 5 "-" "-"`
+	if _, path, _, ok := ParseAccessLine(line); !ok || len(path) != maxPathLen {
+		t.Fatalf("ok=%v len=%d", ok, len(path))
 	}
 }

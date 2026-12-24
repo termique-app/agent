@@ -117,7 +117,11 @@ func (c *Client) PushSecurityEvents(batch []security.Event) error {
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxBodyLog))
-		return fmt.Errorf("client: security events non-2xx response %d: %s", resp.StatusCode, truncate(string(raw), maxBodyLog))
+		err := fmt.Errorf("client: security events non-2xx response %d: %s", resp.StatusCode, truncate(string(raw), maxBodyLog))
+		if resp.StatusCode == http.StatusRequestEntityTooLarge || resp.StatusCode == http.StatusUnprocessableEntity {
+			return fmt.Errorf("%w: %w", security.ErrRejected, err)
+		}
+		return err
 	}
 
 	return nil
