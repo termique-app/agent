@@ -1,9 +1,14 @@
 package security
 
 import (
+	"errors"
 	"log"
 	"sync"
 )
+
+// ErrRejected marks a batch the server will never accept as is (too large or
+// invalid), so resending it unchanged would block every later event.
+var ErrRejected = errors.New("batch rejected")
 
 // Buffer accumulates matched events in memory between flushes. v1 has no
 // local disk spillover (FR-1.5) — anything beyond maxBatch at flush time is
@@ -46,7 +51,8 @@ func (b *Buffer) Len() int {
 // moment they exceed the cap. On send success, the sent batch is removed
 // from the buffer. On send failure, the sent batch is NOT removed — it stays
 // buffered for retry on the next flush (FR-2.5), and the error is returned
-// to the caller.
+// to the caller. A batch rejected with ErrRejected is split until only the
+// offending events are dropped.
 func (b *Buffer) Flush(send func([]Event) error) error {
 	b.mu.Lock()
 	if len(b.events) == 0 {
@@ -70,18 +76,38 @@ func (b *Buffer) Flush(send func([]Event) error) error {
 		log.Printf("security: flush dropped %d event(s) beyond max batch size (%d)", dropped, b.maxBatch)
 	}
 
-	err := send(batch)
+	done, err := deliver(batch, send)
 
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	toRemove := dropped
-	if err == nil {
-		toRemove += len(batch)
-	}
+	toRemove := dropped + done
 	if toRemove > len(b.events) {
 		toRemove = len(b.events)
 	}
 	b.events = b.events[toRemove:]
 
 	return err
+}
+
+// deliver sends batch and reports how many leading events are finished with,
+// either delivered or dropped as unacceptable.
+func deliver(batch []Event, send func([]Event) error) (int, error) {
+	err := send(batch)
+	if err == nil {
+		return len(batch), nil
+	}
+	if !errors.Is(err, ErrRejected) {
+		return 0, err
+	}
+	if len(batch) == 1 {
+		log.Printf("security: dropped one %s event the server rejected", batch[0].Type)
+		return 1, nil
+	}
+	half := len(batch) / 2
+	done, err := deliver(batch[:half], send)
+	if err != nil {
+		return done, err
+	}
+	rest, err := deliver(batch[half:], send)
+	return done + rest, err
 }

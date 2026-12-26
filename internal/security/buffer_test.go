@@ -2,6 +2,7 @@ package security
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 )
@@ -99,5 +100,45 @@ func TestBuffer_FlushOnEmptyBufferIsNoop(t *testing.T) {
 	}
 	if called {
 		t.Fatal("send should not be called when the buffer is empty")
+	}
+}
+
+func TestBuffer_RejectedEventDoesNotBlockTheRest(t *testing.T) {
+	b := NewBuffer(200)
+	b.Add(makeEvents(20)...)
+	b.Add(Event{Type: EventHTTPPathBruteForce, Path: "bad"})
+	b.Add(makeEvents(20)...)
+
+	delivered := 0
+	err := b.Flush(func(batch []Event) error {
+		for _, ev := range batch {
+			if ev.Path == "bad" {
+				return fmt.Errorf("%w: 413", ErrRejected)
+			}
+		}
+		delivered += len(batch)
+		return nil
+	})
+	if err != nil || delivered != 40 || b.Len() != 0 {
+		t.Fatalf("err=%v delivered=%d left=%d", err, delivered, b.Len())
+	}
+}
+
+func TestBuffer_FailureWhileSplittingKeepsOnlyUnsent(t *testing.T) {
+	b := NewBuffer(200)
+	b.Add(makeEvents(10)...)
+	calls := 0
+	err := b.Flush(func(batch []Event) error {
+		calls++
+		switch calls {
+		case 1:
+			return ErrRejected
+		case 2:
+			return nil
+		}
+		return errors.New("network error")
+	})
+	if err == nil || b.Len() != 5 {
+		t.Fatalf("err=%v left=%d", err, b.Len())
 	}
 }
