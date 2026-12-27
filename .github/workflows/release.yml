@@ -36,12 +36,15 @@ jobs:
         env:
           GOOS: ${{ matrix.GOOS }}
           GOARCH: ${{ matrix.GOARCH }}
+          # A cgo build links the runner's glibc and will not start on older distros.
+          CGO_ENABLED: "0"
         run: |
           mkdir -p dist
           go build \
             -ldflags "-X main.version=${{ github.ref_name }}" \
             -o dist/termique-agent-linux-${{ matrix.GOARCH }} \
             .
+          file dist/termique-agent-linux-${{ matrix.GOARCH }} | grep 'statically linked'
 
       - name: Checksum
         run: sha256sum dist/termique-agent-linux-${{ matrix.GOARCH }} > dist/termique-agent-linux-${{ matrix.GOARCH }}.sha256

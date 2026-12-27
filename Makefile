@@ -1,3 +1,5 @@
+export CGO_ENABLED = 0
+
 build-amd64:
 	GOOS=linux GOARCH=amd64 go build -o dist/termique-agent-linux-amd64 .
 
